@@ -1,0 +1,639 @@
+name: CI/CD Pipeline
+
+# Cloakpay's single CI/CD pipeline. Stages run strictly in order (each job
+# `needs` the one before it), so the Actions "graph" view for a run reads
+# top-to-bottom as one pipeline diagram instead of several parallel workflows:
+#
+#   lint -> circuits -> contracts -> frontend -> security -> codeql
+#         -> package -> release (tags only) -> deploy (main only) -> pipeline
+#
+# Triggers: every PR/push to main, nightly (catches newly disclosed CVEs
+# against unchanged code), on version tags (attaches a GitHub Release), and
+# on demand via workflow_dispatch.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * *" # nightly, staggered off the hour
+  workflow_dispatch:
+    inputs:
+      deploy_environment:
+        description: "Environment to deploy to on this run"
+        type: choice
+        options: [development, staging, production]
+        default: development
+
+concurrency:
+  group: pipeline-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # ---------------------------------------------------------------------
+  # Stage 1 — Lint & static checks
+  # ---------------------------------------------------------------------
+  lint:
+    name: "1. Lint & format"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: "npm"
+          cache-dependency-path: |
+            frontend/package-lock.json
+            circuits/package-lock.json
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.91.0"
+          components: rustfmt, clippy
+          targets: wasm32v1-none
+
+      - name: Cache cargo registry & target dirs
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            contracts/target
+            tools/circom2soroban/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('contracts/Cargo.lock', 'tools/circom2soroban/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Verify lockfiles are in sync
+        run: bash scripts/ci/verify-lockfiles.sh
+
+      - name: Format check (contracts)
+        run: cargo fmt --manifest-path contracts/Cargo.toml --all -- --check
+
+      - name: Clippy (contracts, deny warnings)
+        run: cargo clippy --manifest-path contracts/Cargo.toml --all-targets --all-features -- -D warnings
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+
+      - name: Type check (frontend)
+        working-directory: frontend
+        run: npm run typecheck
+
+      - name: Lint (frontend, zero warnings)
+        working-directory: frontend
+        run: npm run lint
+
+      - name: Format check (frontend)
+        working-directory: frontend
+        run: npm run format:check
+
+      - name: Dead code / unused imports (knip)
+        working-directory: frontend
+        run: npm run dead-code
+        continue-on-error: true
+
+      - name: Validate environment configuration
+        run: bash scripts/ci/validate-env.sh
+
+  # ---------------------------------------------------------------------
+  # Stage 2 — Circuits (compile + prove/verify test harness)
+  # ---------------------------------------------------------------------
+  circuits:
+    name: "2. Circuits: build & test"
+    needs: lint
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: circuits
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: "npm"
+          cache-dependency-path: circuits/package-lock.json
+
+      - name: Install pinned Rust toolchain (for circom build)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache circom binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/circom
+          key: circom-v2.1.9-${{ runner.os }}
+
+      - name: Install circom
+        run: bash ../scripts/ci/install-circom.sh
+        env:
+          CIRCOM_VERSION: v2.1.9
+
+      - name: Install npm dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Compile every circuit
+        run: |
+          for c in ping payroll_batch withdraw disclosure; do
+            echo "::group::compile $c"
+            bash compile.sh "$c"
+            echo "::endgroup::"
+          done
+
+      - name: Validate compiled artifacts
+        run: |
+          for c in payroll_batch withdraw disclosure; do
+            f="build/$c/$c.r1cs"
+            w="build/$c/${c}_js/$c.wasm"
+            test -f "$f" || { echo "::error::missing $f"; exit 1; }
+            test -f "$w" || { echo "::error::missing $w"; exit 1; }
+          done
+          echo "all circuit artifacts present"
+
+      - name: Cache powers-of-tau (one-time trusted setup input)
+        uses: actions/cache@v4
+        with:
+          path: circuits/build/pot
+          key: circuits-ptau-power12-v1
+
+      - name: Run full prove/verify test harness
+        run: bash test.sh
+
+      - name: Upload circuit build artifacts (debug)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: circuits-build-debug
+          path: circuits/build
+          retention-days: 3
+
+  # ---------------------------------------------------------------------
+  # Stage 3 — Contracts (Soroban / Rust)
+  # ---------------------------------------------------------------------
+  contracts:
+    name: "3. Contracts: build & test"
+    needs: circuits
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.91.0"
+          components: rustfmt, clippy
+          targets: wasm32v1-none
+
+      - name: Cache cargo registry & target dirs
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            contracts/target
+            tools/circom2soroban/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('contracts/Cargo.lock', 'tools/circom2soroban/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Build contracts for wasm32v1-none (release)
+        run: cargo build --manifest-path contracts/Cargo.toml --release --target wasm32v1-none
+
+      - name: Validate wasm artifacts
+        run: |
+          shopt -s nullglob
+          wasms=(contracts/target/wasm32v1-none/release/*.wasm)
+          if [[ ${#wasms[@]} -eq 0 ]]; then
+            echo "::error::no .wasm artifacts produced"; exit 1
+          fi
+          for w in "${wasms[@]}"; do
+            echo ">> $w: $(du -h "$w" | cut -f1)"
+          done
+
+      - name: Run contract unit + adversarial tests
+        run: cargo test --manifest-path contracts/Cargo.toml --all-features
+
+      - name: Build circom2soroban (native)
+        run: cargo build --manifest-path tools/circom2soroban/Cargo.toml --release
+
+      - name: Upload wasm artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: contract-wasm
+          path: contracts/target/wasm32v1-none/release/*.wasm
+          retention-days: 14
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------
+  # Stage 4 — Frontend (Next.js)
+  # ---------------------------------------------------------------------
+  frontend:
+    name: "4. Frontend: build & test"
+    needs: contracts
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Unit / integration tests
+        run: npm test
+
+      - name: Production build
+        run: npm run build
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+
+      - name: Validate static build output
+        run: |
+          test -d .next || { echo "::error::.next build output missing"; exit 1; }
+          test -f public/circuits/payroll_batch/payroll_batch.wasm || {
+            echo "::error::expected circuit artifacts missing from public/circuits"; exit 1;
+          }
+          echo "frontend build output OK"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-build
+          path: frontend/.next
+          retention-days: 7
+          if-no-files-found: error
+          include-hidden-files: true
+
+  # ---------------------------------------------------------------------
+  # Stage 5 — Security (secrets, dependency audit, license/advisory, SAST)
+  # ---------------------------------------------------------------------
+  security:
+    name: "5. Security scan"
+    needs: frontend
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: TruffleHog (PR diff, verified secrets only)
+        if: github.event_name == 'pull_request'
+        uses: trufflesecurity/trufflehog@main
+        with:
+          base: ${{ github.event.pull_request.base.sha }}
+          head: ${{ github.event.pull_request.head.sha }}
+          extra_args: --only-verified
+
+      - name: TruffleHog (full history, verified secrets only)
+        if: github.event_name != 'pull_request'
+        uses: trufflesecurity/trufflehog@main
+        with:
+          extra_args: --only-verified
+
+      - name: Reject committed private key material
+        run: |
+          if git grep -InE '(-----BEGIN (RSA|EC|OPENSSH|PGP) PRIVATE KEY-----|"S[A-Z2-7]{55}")' -- \
+              ':!*.md' ':!**/test/**' ':!**/*test*' ; then
+            echo "::error::possible private key / secret seed committed"
+            exit 1
+          fi
+          echo "no private key material found"
+
+      - name: Dependency review (PR diff)
+        if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high
+          allow-licenses: MIT, Apache-2.0, ISC, BSD-2-Clause, BSD-3-Clause, Unicode-3.0, Unicode-DFS-2016, Zlib, CC0-1.0, MPL-2.0
+          comment-summary-in-pr: always
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: "npm"
+          cache-dependency-path: |
+            frontend/package-lock.json
+            circuits/package-lock.json
+
+      - name: npm audit (frontend, production deps, high+)
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm audit --omit=dev --audit-level=high
+
+      - name: npm audit (circuits, production deps, high+)
+        working-directory: circuits
+        run: |
+          npm ci --no-audit --no-fund
+          npm audit --omit=dev --audit-level=high
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo-audit / cargo-deny binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/bin
+          key: cargo-audit-tools-${{ runner.os }}
+
+      - name: Install cargo-audit + cargo-deny
+        run: |
+          command -v cargo-audit >/dev/null || cargo install --locked cargo-audit
+          command -v cargo-deny >/dev/null || cargo install --locked cargo-deny
+
+      - name: cargo audit (contracts)
+        run: cargo audit --file contracts/Cargo.lock
+
+      - name: cargo audit (circom2soroban)
+        run: cargo audit --file tools/circom2soroban/Cargo.lock
+
+      - name: cargo deny (licenses + advisories)
+        run: cargo deny --manifest-path contracts/Cargo.toml check
+
+      - name: Install semgrep
+        run: python3 -m pip install --quiet --break-system-packages semgrep
+
+      - name: SAST (semgrep, OWASP + security-audit rulesets)
+        run: |
+          semgrep scan \
+            --config=p/security-audit \
+            --config=p/owasp-top-ten \
+            --severity=ERROR \
+            --error \
+            --metrics=off \
+            frontend contracts tools circuits
+
+  # ---------------------------------------------------------------------
+  # Stage 6 — CodeQL (native GitHub SAST for the frontend)
+  # ---------------------------------------------------------------------
+  codeql:
+    name: "6. CodeQL analysis"
+    needs: security
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: javascript-typescript
+          source-root: frontend
+
+      - uses: github/codeql-action/autobuild@v3
+
+      - uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:javascript-typescript"
+
+  # ---------------------------------------------------------------------
+  # Stage 7 — Package (build the artifact bundle every downstream stage uses)
+  # ---------------------------------------------------------------------
+  package:
+    name: "7. Package artifacts"
+    needs: codeql
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.91.0"
+          targets: wasm32v1-none
+
+      - name: Cache cargo registry & target dirs
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            contracts/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('contracts/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Build contracts (release, wasm32v1-none)
+        run: cargo build --manifest-path contracts/Cargo.toml --release --target wasm32v1-none
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+
+      - name: Assemble release bundle
+        run: |
+          mkdir -p dist
+          cp contracts/target/wasm32v1-none/release/*.wasm dist/
+          tar -C frontend -czf dist/frontend-build.tar.gz .next public
+          sha256sum dist/* > dist/SHA256SUMS.txt
+
+      - name: Upload release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: dist
+          retention-days: 90
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------
+  # Stage 8 — Release (only on version tags: attach the bundle to a GH Release)
+  # ---------------------------------------------------------------------
+  release:
+    name: "8. Release"
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: dist
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" dist/* \
+            --title "${{ github.ref_name }}" \
+            --generate-notes
+
+  # ---------------------------------------------------------------------
+  # Stage 9 — Deploy (development on push to main; manual for other envs)
+  # ---------------------------------------------------------------------
+  deploy:
+    name: "9. Deploy"
+    needs: package
+    if: >
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.deploy_environment || 'development' }}
+    env:
+      DEPLOY_ENV: ${{ inputs.deploy_environment || 'development' }}
+      STELLAR_SECRET_KEY: ${{ secrets.STELLAR_SECRET_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve target network
+        id: resolve
+        run: |
+          case "$DEPLOY_ENV" in
+            development) network=testnet ;;
+            staging)     network=testnet ;;
+            production)  network=mainnet ;;
+            *) echo "::error::unknown environment $DEPLOY_ENV"; exit 1 ;;
+          esac
+          echo "network=$network" >> "$GITHUB_OUTPUT"
+          echo "identity=cloakpay-$DEPLOY_ENV" >> "$GITHUB_OUTPUT"
+
+      - name: Check deploy credentials
+        id: check
+        run: |
+          if [[ -z "${STELLAR_SECRET_KEY:-}" ]]; then
+            echo "::notice::secrets.STELLAR_SECRET_KEY is not configured for '${DEPLOY_ENV}' — skipping the live deploy step. Configure it in Settings > Environments > ${DEPLOY_ENV} to enable real deploys."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install pinned Rust toolchain
+        if: steps.check.outputs.present == 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.91.0"
+          targets: wasm32v1-none
+
+      - name: Cache cargo registry & target dirs
+        if: steps.check.outputs.present == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            contracts/target
+            tools/circom2soroban/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('contracts/Cargo.lock', 'tools/circom2soroban/Cargo.lock') }}
+
+      - name: Build contracts (release, wasm32v1-none)
+        if: steps.check.outputs.present == 'true'
+        run: cargo build --manifest-path contracts/Cargo.toml --release --target wasm32v1-none
+
+      - name: Build circom2soroban
+        if: steps.check.outputs.present == 'true'
+        run: cargo build --manifest-path tools/circom2soroban/Cargo.toml --release
+
+      - name: Install stellar CLI
+        if: steps.check.outputs.present == 'true'
+        run: bash scripts/ci/install-soroban-cli.sh
+
+      - name: Import deploy identity
+        if: steps.check.outputs.present == 'true'
+        run: stellar keys add "${{ steps.resolve.outputs.identity }}" --secret-key <<<"$STELLAR_SECRET_KEY"
+
+      - name: Deploy contracts
+        if: steps.check.outputs.present == 'true'
+        env:
+          NETWORK: ${{ steps.resolve.outputs.network }}
+          IDENTITY: ${{ steps.resolve.outputs.identity }}
+        run: bash scripts/deploy.sh
+
+      - name: Sync frontend config to deployed contract IDs
+        if: steps.check.outputs.present == 'true'
+        env:
+          NETWORK: ${{ steps.resolve.outputs.network }}
+        run: |
+          PAYROLL="$(node -e "console.log(require('./deployments/${NETWORK}.json').payroll)")"
+          USDC="$(node -e "console.log(require('./deployments/${NETWORK}.json').usdc_sac)")"
+          CFG="frontend/lib/config.ts"
+          sed -i "s/payroll: \"C[A-Z0-9]*\"/payroll: \"$PAYROLL\"/" "$CFG"
+          sed -i "s/usdcSac: \"C[A-Z0-9]*\"/usdcSac: \"$USDC\"/" "$CFG"
+          echo ">> frontend/lib/config.ts synced (payroll=$PAYROLL, usdcSac=$USDC)"
+
+      - name: Smoke test
+        if: steps.check.outputs.present == 'true'
+        env:
+          NETWORK: ${{ steps.resolve.outputs.network }}
+          IDENTITY: ${{ steps.resolve.outputs.identity }}
+        run: |
+          if [[ "$DEPLOY_ENV" == "production" ]]; then
+            echo ">> production: read-only sanity check only (no state-mutating e2e)"
+            PAYROLL="$(node -e "console.log(require('./deployments/${NETWORK}.json').payroll)")"
+            stellar contract invoke --id "$PAYROLL" --source "$IDENTITY" --network "$NETWORK" -- --help >/dev/null
+          else
+            bash scripts/e2e.sh
+          fi
+
+      - name: Upload deployment state
+        if: always() && steps.check.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-state-${{ env.DEPLOY_ENV }}-${{ github.run_id }}
+          path: |
+            deployments/
+            frontend/lib/config.ts
+          retention-days: 90
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------
+  # Final stage — single required status check for branch protection
+  # ---------------------------------------------------------------------
+  pipeline:
+    name: "Pipeline complete"
+    if: always()
+    needs: [lint, circuits, contracts, frontend, security, codeql, package, release, deploy]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify every required stage passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ',') }}
+        run: |
+          echo "stage results: $RESULTS"
+          IFS=',' read -ra arr <<< "$RESULTS"
+          fail=0
+          for r in "${arr[@]}"; do
+            if [[ "$r" != "success" && "$r" != "skipped" ]]; then
+              fail=1
+            fi
+          done
+          if [[ "$fail" -ne 0 ]]; then
+            echo "::error::one or more pipeline stages failed"
+            exit 1
+          fi
+          echo "all pipeline stages passed (or were skipped intentionally)"
