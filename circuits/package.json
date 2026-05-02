@@ -1,0 +1,16 @@
+{
+  "name": "cloakpay-circuits",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Circom circuits for Cloakpay (payroll_batch, withdraw, disclosure).",
+  "scripts": {
+    "compile": "bash compile.sh",
+    "test": "bash test.sh"
+  },
+  "dependencies": {
+    "circomlib": "2.0.5"
+  },
+  "devDependencies": {
+    "snarkjs": "0.7.6"
+  }
+}
