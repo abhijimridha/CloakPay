@@ -1,0 +1,27 @@
+Cloakpay — contract attribution
+================================
+
+This directory contains code adapted from the Stellar soroban-examples
+repository, used under the Apache License, Version 2.0.
+
+    Source:  https://github.com/stellar/soroban-examples
+    License: Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+
+Adapted components:
+
+1. contracts/verifier/  — Groth16 BLS12-381 on-chain verifier
+   from soroban-examples/groth16_verifier (Apache-2.0). Unmodified verification
+   logic; packaged as the Cloakpay `verifier` crate.
+
+2. contracts/zk/        — Groth16 verification-key / proof / public-signal
+   (de)serialization plus in-process BLS12-381 verification, from
+   soroban-examples/privacy-pools/libs/zk (Apache-2.0). The crate's test module
+   (which imported the verifier wasm by relative path) was removed; the
+   verification logic is unchanged.
+
+The Circom Poseidon255 hash (circuits/lib/poseidon255*.circom) is likewise
+adapted from soroban-examples/privacy-pools (Apache-2.0); see the header in that
+file and the project README.
+
+The Apache-2.0 license text applies to the adapted portions above. The remainder
+of Cloakpay is licensed under MIT (see ../LICENSE).
