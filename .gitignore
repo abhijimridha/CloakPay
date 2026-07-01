@@ -1,0 +1,40 @@
+# --- Rust / Soroban ---
+target/
+**/*.rs.bk
+*.wasm
+
+# --- Node / Next.js ---
+node_modules/
+.next/
+out/
+dist/
+*.log
+npm-debug.log*
+.pnp.*
+.yarn/*
+
+# --- Circuits / zk artifacts (build outputs; keep sources) ---
+circuits/build/
+*.r1cs
+*.sym
+*.zkey
+*.ptau
+*_js/
+witness.wtns
+# keep verification keys & wasm copied into frontend/public/circuits/ (tracked)
+!frontend/public/circuits/**
+
+# --- Env / secrets ---
+.env
+.env.*
+!.env.example
+*.pem
+deployments/*.local.json
+
+# --- OS / editor ---
+.DS_Store
+.idea/
+.vscode/
+*.swp
+tools/circom2soroban/target/
+contracts/**/test_snapshots/

@@ -1,0 +1,6 @@
+# Pinned Rust toolchain for Soroban contract builds.
+# wasm32v1-none is the target used by stellar-cli 23.x for `stellar contract build`.
+[toolchain]
+channel = "1.91.0"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32v1-none"]
