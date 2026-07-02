@@ -1,0 +1,41 @@
+version: 2
+updates:
+  - package-ecosystem: "npm"
+    directory: "/frontend"
+    schedule:
+      interval: "weekly"
+    groups:
+      frontend-minor-patch:
+        update-types: ["minor", "patch"]
+    open-pull-requests-limit: 10
+    labels: ["dependencies", "frontend"]
+
+  - package-ecosystem: "npm"
+    directory: "/circuits"
+    schedule:
+      interval: "weekly"
+    groups:
+      circuits-minor-patch:
+        update-types: ["minor", "patch"]
+    labels: ["dependencies", "circuits"]
+
+  - package-ecosystem: "cargo"
+    directory: "/contracts"
+    schedule:
+      interval: "weekly"
+    groups:
+      contracts-minor-patch:
+        update-types: ["minor", "patch"]
+    labels: ["dependencies", "contracts"]
+
+  - package-ecosystem: "cargo"
+    directory: "/tools/circom2soroban"
+    schedule:
+      interval: "weekly"
+    labels: ["dependencies", "tools"]
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    labels: ["dependencies", "ci"]
