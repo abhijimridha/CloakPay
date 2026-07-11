@@ -1,0 +1,18 @@
+[package]
+name = "zk"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+publish = false
+
+# Groth16 vk/proof/public (de)serialization + in-process BLS12-381 verification.
+# Vendored from stellar/soroban-examples privacy-pools (libs/zk, Apache-2.0).
+# See ../NOTICE.
+
+[lib]
+crate-type = ["lib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = { workspace = true }
