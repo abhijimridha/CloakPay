@@ -1,0 +1,24 @@
+[package]
+name = "verifier"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+license = "MIT"
+publish = false
+
+# Groth16 BLS12-381 verifier — adapted from stellar/soroban-examples
+# (groth16_verifier, Apache-2.0). See ../NOTICE.
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = { workspace = true }
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+ark-bls12-381 = "0.4.0"
+ark-serialize = "0.4.2"
+ark-ff = "0.4.2"
+ark-ec = "0.4.2"
