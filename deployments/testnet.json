@@ -1,0 +1,9 @@
+{
+  "network": "testnet",
+  "admin": "GBFKTAI7DWEBJZZZ7TZUK4QNJTGN3JVD2TJWN77DUJXQ2EEPGYD7P46E",
+  "usdc_sac": "CDX2EJYN3TCXY6XXBVRVZEV4IQ4WEY2OWTRPCMZ2LCL5ZJNOBN2CSVHW",
+  "payroll": "CDKUOXXIS7PH4CIEYS3325YCGUTSIIVBCB4FZM6TUVISJPAMIHETVYWL",
+  "deployment_tx_hash": null,
+  "verified_at": "2026-07-20",
+  "note": "Addresses documented from the existing testnet deployment. Run scripts/deploy.sh to produce a fresh deployment record and transaction evidence."
+}
