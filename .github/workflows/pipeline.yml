@@ -61,7 +61,7 @@ jobs:
           targets: wasm32v1-none
 
       - name: Cache cargo registry & target dirs
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -128,7 +128,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache circom binary
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cargo/bin/circom
           key: circom-v2.1.9-${{ runner.os }}
@@ -160,7 +160,7 @@ jobs:
           echo "all circuit artifacts present"
 
       - name: Cache powers-of-tau (one-time trusted setup input)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: circuits/build/pot
           key: circuits-ptau-power12-v1
@@ -194,7 +194,7 @@ jobs:
           targets: wasm32v1-none
 
       - name: Cache cargo registry & target dirs
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -349,7 +349,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Cache cargo-audit / cargo-deny binaries
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -425,7 +425,7 @@ jobs:
           targets: wasm32v1-none
 
       - name: Cache cargo registry & target dirs
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -542,7 +542,7 @@ jobs:
 
       - name: Cache cargo registry & target dirs
         if: steps.check.outputs.present == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
